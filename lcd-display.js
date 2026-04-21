@@ -1,123 +1,76 @@
-import { SerialPort } from "serialport";
+import net from "net";
+import { spawn } from "child_process";
+import { fileURLToPath } from "url";
+import path from "path";
 
-const SERIAL_PATH = "/dev/cu.usbmodem1101";
-const BAUD_RATE = 9600;
+const SOCKET_PATH = "/tmp/pi-lcd.sock";
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const BROKER_PATH = path.join(__dirname, "lcd-broker.js");
 
-let port = null;
-let turnStart = null;
-let toolCount = 0;
+const SOCK_KEY = Symbol.for("pi-lcd-display-sock");
 
-function padOrTruncate(text, len = 16) {
-  const s = String(text);
-  return s.length > len ? s.slice(0, len) : s.padEnd(len);
+function getSock() {
+  return globalThis[SOCK_KEY] || null;
 }
 
-function sendLine(row, text) {
-  if (!port?.isOpen) return;
-  const prefix = row === 0 ? "L1:" : "L2:";
-  port.write(`${prefix}${padOrTruncate(text)}\n`);
+function setSock(s) {
+  globalThis[SOCK_KEY] = s;
 }
 
-function sendBoth(line1, line2) {
-  sendLine(0, line1);
-  sendLine(1, line2);
+function send(msg) {
+  const s = getSock();
+  if (!s || s.destroyed) return;
+  s.write(JSON.stringify(msg) + "\n");
 }
 
-function formatDuration(ms) {
-  const sec = Math.floor(ms / 1000);
-  if (sec < 60) return `${sec}s`;
-  const min = Math.floor(sec / 60);
-  const rem = sec % 60;
-  return `${min}m${rem}s`;
+function closeExisting() {
+  const s = getSock();
+  if (s && !s.destroyed) s.end();
+  setSock(null);
 }
 
-
-function openSerial() {
+function tryConnect() {
   return new Promise((resolve) => {
-    try {
-      port = new SerialPort({ path: SERIAL_PATH, baudRate: BAUD_RATE });
-      port.on("open", () => {
-        setTimeout(() => resolve(true), 2000);
-      });
-      port.on("error", (err) => {
-        console.error(`[lcd-display] Serial error: ${err.message}`);
-        port = null;
-        resolve(false);
-      });
-    } catch (err) {
-      console.error(`[lcd-display] Failed to open serial: ${err.message}`);
-      port = null;
+    const s = net.createConnection(SOCKET_PATH);
+    s.on("error", () => {
+      setSock(null);
       resolve(false);
-    }
+    });
+    s.on("connect", () => {
+      setSock(s);
+      resolve(true);
+    });
   });
+}
+
+function spawnBroker() {
+  const child = spawn(process.execPath, [BROKER_PATH], {
+    detached: true,
+    stdio: "ignore",
+  });
+  child.unref();
+}
+
+async function ensureConnected() {
+  closeExisting();
+  if (await tryConnect()) return;
+  spawnBroker();
+  await new Promise((r) => setTimeout(r, 3000));
+  await tryConnect();
 }
 
 export default function lcdDisplayExtension(pi) {
-  pi.on("session_start", async () => {
-    const ok = await openSerial();
-    if (ok) {
-      sendBoth("Pi: Ready", "");
-    }
-  });
+  pi.on("session_start", () => ensureConnected());
 
   pi.on("before_agent_start", () => {
-    turnStart = Date.now();
-    toolCount = 0;
-    sendBoth("Pi: Working...", "");
-  });
-
-  pi.on("tool_call", (event) => {
-    const name = String(event?.toolName ?? "?");
-    sendLine(1, `Tool: ${name}`);
-  });
-
-  pi.on("tool_result", (event) => {
-    const name = String(event?.toolName ?? event?.tool_name ?? "?");
-    const failed = Boolean(event?.error || event?.isError);
-    const suffix = failed ? " X" : " ok";
-    sendLine(1, `Tool: ${name}${suffix}`);
-    toolCount++;
+    send({ type: "state", value: "working" });
   });
 
   pi.on("turn_end", () => {
-    const elapsed = turnStart ? formatDuration(Date.now() - turnStart) : "0s";
-    const tools = toolCount > 0 ? `${toolCount} tool${toolCount > 1 ? "s" : ""}` : "";
-    sendBoth("Pi: Done", tools ? `${elapsed} | ${tools}` : elapsed);
-    turnStart = null;
+    send({ type: "state", value: "done" });
   });
 
   pi.on("session_shutdown", () => {
-    sendBoth("Pi: Offline", "");
-    if (port?.isOpen) {
-      const p = port;
-      port = null;
-      setTimeout(() => {
-        if (p.isOpen) p.close();
-      }, 500);
-    }
-  });
-
-  pi.registerCommand("lcd", {
-    description: "Send custom text to the LCD display. Usage: /lcd <line1> | <line2>",
-    handler: async (args) => {
-      const text = String(args ?? "").trim();
-      if (!text) return { text: "Usage: /lcd <line1> | <line2>" };
-      const parts = text.split("|").map((s) => s.trim());
-      sendLine(0, parts[0] || "");
-      if (parts[1]) sendLine(1, parts[1]);
-      return { text: `LCD updated: "${parts[0]}" / "${parts[1] || ""}"` };
-    },
-  });
-
-  pi.registerCommand("lcd-test", {
-    description: "Test the LCD connection",
-    handler: async () => {
-      if (!port?.isOpen) {
-        const ok = await openSerial();
-        if (!ok) return { text: "LCD: Serial port not available" };
-      }
-      sendBoth("LCD Test OK", "16 chars per row");
-      return { text: "Test pattern sent to LCD" };
-    },
+    closeExisting();
   });
 }
