@@ -1,0 +1,9 @@
+{
+  "name": "pi-lcd-display",
+  "version": "1.0.0",
+  "description": "Pi extension — agent status on 16x2 I2C LCD via Arduino USB serial",
+  "main": "index.ts",
+  "dependencies": {
+    "serialport": "^12.0.0"
+  }
+}
